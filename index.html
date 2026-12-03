@@ -1,0 +1,435 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Crimson Eye">
+<meta name="theme-color" content="#000000">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="manifest" href="manifest.json">
+<title>Crimson Eye</title>
+<style>
+/* VOICE: gothic, quiet, a little menacing
+   IDEA: a xerox-ink ASCII eyeball staring back through the phone
+   PICTURE: the eye itself, full bleed, nothing else
+   COLOUR and TYPE: black, crimson #d61c2c, bone white; Menlo
+   LAYOUT: edge to edge canvas, tiny HUD in the bottom safe area */
+html,body{margin:0;height:100%;background:#000;overflow:hidden;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+canvas{position:fixed;inset:0;width:100vw;height:100vh;height:100dvh;display:block}
+#hud{position:fixed;left:0;right:0;bottom:calc(env(safe-area-inset-bottom) + 8px);text-align:center;font:10px/1.3 Menlo,ui-monospace,monospace;color:#d61c2c;opacity:.75;letter-spacing:.02em;pointer-events:none;white-space:pre}
+#gate{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;padding:0 24px calc(env(safe-area-inset-bottom) + 72px);background:linear-gradient(transparent 45%,rgba(0,0,0,.85));color:#eee8e6;font:15px/1.45 Menlo,ui-monospace,monospace;text-align:center}
+#gate button{font:600 17px Menlo,ui-monospace,monospace;color:#000;background:#d61c2c;border:0;border-radius:999px;padding:14px 30px;min-height:48px;margin-bottom:14px}
+#gate button:focus-visible{outline:2px solid #eee8e6;outline-offset:3px}
+#gate p{margin:0;max-width:30em;opacity:.8;font-size:12px}
+#gate.hide{display:none}
+video{position:fixed;width:1px;height:1px;opacity:0;pointer-events:none}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud"></div>
+<div id="gate">
+  <button id="wake" type="button">Wake the eye</button>
+  <p>It uses your front camera to find your eyes. Nothing is recorded or sent anywhere; the video never leaves your phone.</p>
+</div>
+<video id="v" playsinline muted autoplay></video>
+<script type="module">
+{
+// ---------------------------------------------------------------------------
+// settings
+// ---------------------------------------------------------------------------
+const RAMP = " .`':,;-~=+*rvxzoaeAXH8&W#@";
+const GLYPHS = RAMP + "/|\\";
+const G_SLASH = RAMP.length, G_PIPE = RAMP.length + 1, G_BSLASH = RAMP.length + 2;
+const TONES = [[10,3,5],[92,8,18],[214,28,44],[238,232,230]];
+const N_LEVELS = 10;
+const THORNS = 9, THORN_SPEED = 0.35;
+const MP = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+const MODEL = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task";
+
+const cv = document.getElementById("c"), ctx = cv.getContext("2d", {alpha:false});
+const hud = document.getElementById("hud"), gate = document.getElementById("gate");
+const video = document.getElementById("v");
+
+// ---------------------------------------------------------------------------
+// helpers
+// ---------------------------------------------------------------------------
+const clamp = (x,a,b) => x < a ? a : x > b ? b : x;
+const ss = (e0,e1,x) => { let t = (x-e0)/(e1-e0); t = t<0?0:t>1?1:t; return t*t*(3-2*t); };
+function rng(seed){ return () => { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed>>>15, 1|seed); t = t + Math.imul(t ^ t>>>7, 61|t) ^ t; return ((t ^ t>>>14) >>> 0) / 4294967296; }; }
+function hash2(ix, iy, s){ let h = Math.imul(ix, 374761393) + Math.imul(iy, 668265263) + Math.imul(s, 982451653); h = Math.imul(h ^ h>>>13, 1274126177); return ((h ^ h>>>16) >>> 0) / 4294967296; }
+function vnoise(x, y, s){
+  const ix = Math.floor(x), iy = Math.floor(y); let fx = x-ix, fy = y-iy;
+  fx = fx*fx*(3-2*fx); fy = fy*fy*(3-2*fy);
+  const a = hash2(ix,iy,s), b = hash2(ix+1,iy,s), c = hash2(ix,iy+1,s), d = hash2(ix+1,iy+1,s);
+  return a+(b-a)*fx + (c-a)*fy + (a-b-c+d)*fx*fy;
+}
+function fbm(x, y, s, oct){ let v=0, amp=1, tot=0, f=1; for (let o=0;o<oct;o++){ v += vnoise(x*f, y*f, s+o*17)*amp; tot += amp; amp *= .5; f *= 2; } return v/tot; }
+const hash1 = i => { const x = Math.sin(i*12.9898 + 78.233)*43758.5453; return x - Math.floor(x); };
+
+// ---------------------------------------------------------------------------
+// procedural iris texture (polar), same recipe as the desktop version
+// ---------------------------------------------------------------------------
+const TEX = 256, texR = new Float32Array(TEX*TEX), texG = new Float32Array(TEX*TEX);
+{
+  for (let j=0;j<TEX;j++) for (let i=0;i<TEX;i++){
+    const u = i/(TEX-1), v = j/(TEX-1), dx = u-.5, dy = v-.5;
+    const r = Math.sqrt(dx*dx+dy*dy)*2, a = Math.atan2(dy,dx);
+    const wob = fbm(u*8, v*8, 3, 3)*2;
+    const petals = ss(.15,.55,.5+.5*Math.cos(a*15+wob*2));
+    const fibres = ss(.55,.95,.5+.5*Math.cos(a*61+wob*6+r*3));
+    const fine = ss(.6,1,.5+.5*Math.cos(a*140+wob*9));
+    const reach = 1 - ss(.55,1,r+(wob-1)*.25);
+    const red = clamp(petals*reach*1.15 + fibres*.35*(1-reach*.5), 0, 1);
+    const white = .80 + .12*fibres + .06*fine - .25*ss(.85,1,r);
+    const crypts = ss(.66,.74,fbm(u*35,v*35,9,2))*ss(.3,.45,r)*(1-ss(.75,.85,r));
+    const furrows = ss(.85,1,.5+.5*Math.cos(r*70+wob*3))*ss(.65,.8,r);
+    let R = white*(1-red)+.86*red, G = white*(1-red)+.10*red;
+    const k = (1-.75*crypts)*(1-.45*furrows)*(.68+.32*ss(0,.22,r));
+    R *= k; G *= k;
+    const crest = ss(.03,0,Math.abs(r-.34-(wob-1)*.03))*.9;
+    R = Math.max(R, crest); G = Math.max(G, crest*.3);
+    texR[j*TEX+i] = R; texG[j*TEX+i] = G;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// grid + glyph atlas
+// ---------------------------------------------------------------------------
+let OPEN = 1, W, H, dpr, cols, rows, cw, ch, cwCss, chCss, N, unit;
+let X, Y, skinN, skinF, speck, veinA, veinB, wet, hatchM, atlas;
+let codeBuf;
+
+function setup(){
+  dpr = Math.min(window.devicePixelRatio || 1, 3);
+  W = window.innerWidth; H = window.innerHeight;
+  cv.width = Math.round(W*dpr); cv.height = Math.round(H*dpr);
+  const fontPx = clamp(Math.min(W, H*1.6) / 84 / 0.6, 6.5, 11);
+  const font = `bold ${fontPx}px Menlo, "SF Mono", ui-monospace, monospace`;
+  ctx.font = font;
+  cwCss = ctx.measureText("@").width; chCss = fontPx*1.18;
+  cw = Math.max(1, Math.round(cwCss*dpr)); ch = Math.max(1, Math.round(chCss*dpr));
+  cols = Math.ceil(cv.width/cw); rows = Math.ceil(cv.height/ch); N = cols*rows;
+  // eye units: the eyeball (radius 1.62) fills the narrow side
+  unit = Math.min(W/(2*1.22), H/(2*1.12));
+  OPEN = H > W*1.2 ? 1.25 : 1.0;          // taller lids in portrait
+  X = new Float32Array(N); Y = new Float32Array(N);
+  skinN = new Float32Array(N); skinF = new Float32Array(N); speck = new Float32Array(N);
+  veinA = new Float32Array(N); veinB = new Float32Array(N); wet = new Float32Array(N); hatchM = new Uint8Array(N);
+  codeBuf = new Int32Array(N);
+  const rnd = rng(7);
+  for (let r=0;r<rows;r++) for (let c=0;c<cols;c++){
+    const i = r*cols+c;
+    const x = ((c+.5)*cw/dpr - W/2)/unit, y = (H/2 - (r+.5)*ch/dpr)/unit;
+    X[i] = x; Y[i] = y;
+    skinN[i] = fbm(x*3.5+10, y*3.5, 1, 4);
+    skinF[i] = fbm(x*16, y*16, 2, 2);
+    veinA[i] = fbm(x*5.8, y*5.8, 4, 4);
+    veinB[i] = fbm(x*12.6, y*12.6, 5, 3);
+    speck[i] = rnd(); wet[i] = rnd();
+    hatchM[i] = (r + c) % 3 === 0 ? 1 : 0;
+  }
+  // atlas: one cell per (glyph, tone, level), coloured in advance
+  atlas = document.createElement("canvas");
+  atlas.width = GLYPHS.length*cw; atlas.height = 4*N_LEVELS*ch;
+  const a = atlas.getContext("2d");
+  a.fillStyle = "#000"; a.fillRect(0,0,atlas.width,atlas.height);
+  a.font = `bold ${fontPx*dpr}px Menlo, "SF Mono", ui-monospace, monospace`;
+  a.textBaseline = "middle";
+  for (let t=0;t<4;t++) for (let l=0;l<N_LEVELS;l++){
+    const k = l/(N_LEVELS-1), col = TONES[t];
+    a.fillStyle = `rgb(${col[0]*k|0},${col[1]*k|0},${col[2]*k|0})`;
+    for (let g=0; g<GLYPHS.length; g++) a.fillText(GLYPHS[g], g*cw, (t*N_LEVELS+l)*ch + ch/2);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// shader: one glyph / tone / brightness per cell
+// ---------------------------------------------------------------------------
+const R0 = 1.62, IRIS_T = 0.405, ECX = 0, ECY = -0.02, A = 1.48;
+const LX = -0.35/1.0, LY = 0.55, LZ = 0.76, LN = Math.hypot(LX,LY,LZ);
+
+function renderFrame(t, yaw, pitch, pupilScale, lidOpen, threat){
+  const gx = Math.sin(yaw)*Math.cos(pitch), gy = Math.sin(pitch), gz = Math.cos(yaw)*Math.cos(pitch);
+  const rx = Math.cos(yaw), ry = 0, rz = -Math.sin(yaw);
+  const ux = gy*rz - gz*ry, uy = gz*rx - gx*rz, uz = gx*ry - gy*rx;
+  const p = 0.36*pupilScale, rTip = 0.58 - 0.14*threat;
+  const hx = ECX + R0*gx*.97 - .075, hy = ECY + R0*gy*.97 + .075;
+  const cell = cw/dpr/unit, bar = Math.max(.016, cell*1.05);
+  const bloodshot = .45 + .55*threat, openK = ss(.05,.4,lidOpen);
+  const nR = RAMP.length;
+
+  for (let i=0;i<N;i++){
+    const X0 = X[i], Y0 = Y[i], x = X0 - ECX, y = Y0 - ECY;
+    const rr = x*x + y*y;
+    const xs = clamp(X0/A, -1, 1), shape = Math.max(1 - xs*xs, 0);
+    const skew = .10*X0;
+    const yTop = ((.72*lidOpen + .02) + pitch*.25*lidOpen)*OPEN*Math.pow(shape,.72) + skew*.5 + ECY;
+    const yBot = -(.50*(.35+.65*lidOpen) - pitch*.12)*OPEN*Math.pow(shape,.85) + skew*.2 + ECY - .05;
+    const inside = Y0 < yTop && Y0 > yBot && Math.abs(X0) < A && rr < R0*R0;
+    const dTop = yTop - Y0, dBot = Y0 - yBot;
+    let lum, red, glyph = -1, glum = 0;
+
+    if (inside){
+      const z = Math.sqrt(R0*R0 - rr), nx = x/R0, ny = y/R0, nz = z/R0;
+      const lambert = Math.max(0, (nx*LX + ny*LY + nz*LZ)/LN);
+      const theta = Math.acos(clamp(nx*gx + ny*gy + nz*gz, -1, 1));
+      const ang = Math.atan2(nx*ux + ny*uy + nz*uz, nx*rx + ny*ry + nz*rz);
+      const rad = theta/IRIS_T;
+      const radJ = rad + .025*Math.sin(ang*23 + 1.7) + .015*Math.sin(ang*57);
+
+      if (radJ < 1){
+        // iris, warped by the pupil, slowly turning
+        const rw = .5*clamp((rad-p)/Math.max(1e-3,1-p),0,1)*.86 + .07;
+        const a2 = ang - .10*t;
+        const iu = clamp((.5 + Math.cos(a2)*rw)*(TEX-1)|0, 0, TEX-1), iv = clamp((.5 + Math.sin(a2)*rw)*(TEX-1)|0, 0, TEX-1);
+        const tr = texR[iv*TEX+iu], tg = texG[iv*TEX+iu];
+        const refLum = .30*tr + .70*tg;
+        red = clamp((tr - tg)*1.3, 0, 1);
+        lum = (.5 + .5*Math.max(refLum, red))*(.7 + .3*lambert);
+        red = clamp(red + (refLum < .92 ? .6 : 0), 0, 1);
+        // thorn crown, turning the other way
+        const ph = (ang + THORN_SPEED*t + .55*(1-rad))*THORNS/(2*Math.PI);
+        const loc = ph - Math.floor(ph) - .5;
+        const taper = clamp((rad - rTip)/(.97 - rTip), 0, 1), hw = .36*Math.pow(taper,.75);
+        if (rad > rTip && rad < .98 && Math.abs(loc) < hw){
+          const edge = Math.abs(loc) > hw - .06 && taper > .25;
+          lum = edge ? .75 : 0; red = edge ? 1 : 0;
+        }
+      } else {
+        // sclera + veins
+        const raA = 1 - Math.abs(2*veinA[i]-1), raB = 1 - Math.abs(2*veinB[i]-1);
+        const trunk = ss(.93,.975,raA), twig = ss(.95,.985,raB)*ss(.45,.6,veinA[i]);
+        const reach = ss(1.25-.2*threat, 2.6-.6*threat, rad);
+        const veins = clamp((trunk + twig*.8)*reach*bloodshot*1.4, 0, 1);
+        red = clamp(veins + ss(2.2,3.8,rad)*(.22+.35*threat), 0, 1);
+        lum = (.62 + .38*Math.pow(lambert,.7))*(1 - .3*veins);
+        lum *= 1 - ss(.06,0,Math.abs(rad-1.42))*.75;
+        lum *= 1 - ss(1.35,1.12,rad)*.25;
+      }
+      const limbus = ss(.88,.97,radJ)*(1 - ss(1.10,1.17,radJ));
+      lum *= 1 - limbus*.97; red *= 1 - limbus;
+      const ruff = ss(.05,0,Math.abs(rad-(p+.04)));
+      const pupil = 1 - ss(p-.05, p+.02, rad);
+      red = Math.max(red, ruff*(1-pupil)*.9);
+      lum *= 1 - pupil*.98; red *= 1 - pupil;
+      // cornea: window reflection + glint
+      if (rad < 1.25){
+        const wx = X0 - hx, wy = (Y0 - hy)*1.15, ww = .085, wh = .07;
+        let refl = 0;
+        if (Math.abs(wx) < ww && Math.abs(wy) < wh){
+          const frame = Math.abs(wx) > ww-bar || Math.abs(wy) > wh-bar*1.6 || Math.abs(wx) < bar*.6 || Math.abs(wy) < bar*.9;
+          refl = frame ? .97 : .55;
+        }
+        refl = Math.max(refl, ss(.035,0,Math.hypot(wx-.21, wy+.17))*.95);
+        if (refl > lum){ lum = refl; if (refl > .5) red = 0; }
+      }
+      // lid shadow, corners, caruncle, waterline
+      lum *= (.25 + .75*ss(-.02,.22,dTop)*ss(-.02,.08,dBot))*(.55 + .45*ss(A, A*.64, Math.abs(X0)));
+      if (ss(A*.80, A*.93, X0) > .3){ lum = .45 + (wet[i] > .7 ? .35*wet[i] : 0); red = 1; }
+      if (dBot >= 0 && dBot < .045 + .01*shape){ if (wet[i] > .88){ lum = .95; red = 0; } else { lum = .42; red = .9; } }
+    } else {
+      // skin, creases, under-eye lines, xerox speckle
+      const sk = skinN[i], distOut = Y0 >= yTop ? Y0 - yTop : yBot - Y0;
+      lum = (.16 + .34*sk + .14*skinF[i])*(.35 + .65*ss(0,.18,distOut));
+      const cy = yTop + .20 + .08*shape;
+      if (Y0 > yTop && Y0 < cy) lum *= .8 + .5*ss(yTop+.03, cy, Y0);
+      const crease = shape > .05 ? ss(.045,0,Math.abs(Y0-cy)) : 0;
+      const crease2 = shape > .25 ? ss(.025,0,Math.abs(Y0-cy-.09-.03*shape)) : 0;
+      lum = lum*(1-crease*.9)*(1-crease2*.6) + (shape > .3 ? ss(.03,0,Math.abs(Y0-cy+.06))*.35 : 0);
+      let under = 0;
+      if (shape > .15) under = Math.max(under, ss(.022,0,Math.abs(Y0-(yBot-.13-.05*shape))));
+      if (shape > .35) under = Math.max(under, ss(.018,0,Math.abs(Y0-(yBot-.26-.05*shape))));
+      lum *= 1 - under*.7;
+      if (speck[i] > .965 - .05*sk && sk > .52){ lum = .75 + .25*speck[i]; red = 0; } else red = .85;
+      // lashes: directional strokes, upper and lower
+      for (let k=0;k<2;k++){
+        const up = k === 0;
+        const yl = up ? yTop + .03 + .03*shape : yBot - .02, sgn = up ? 1 : -1;
+        const len = up ? .06 + .12*Math.pow(shape,.6) : .03 + .05*shape;
+        const d = (Y0 - yl)*sgn;
+        if (d > 0 && d < len && Math.abs(X0) < A*.93){
+          const lean = (X0/A)*(up ? .95 : .7) + .6*(X0/A)*(d/len);
+          const sp = (up ? 3.3 : 4.2)*cell, xr = (X0 - lean*d)/sp, st = Math.floor(xr), h = hash1(st);
+          if (xr - st < .34 && h > .12 && d < len*(.5+.5*h)){
+            const ls = lean*sgn;
+            glyph = ls > .28 ? G_SLASH : ls < -.28 ? G_BSLASH : G_PIPE;
+            glum = (.55 + .4*(1 - d/len))*openK + .2;
+          }
+        }
+      }
+    }
+    // lid rims
+    if (Math.abs(X0) < A && Math.abs(Y0 - yTop) < .035 + .03*shape) lum = .02;
+    else if (!inside && Math.abs(X0) < A*.98 && Math.abs(Y0 - yBot) < .018) lum = .06;
+
+    // grain + quantise
+    lum = clamp(lum + (hash2(i, (t*24)|0, 9) - .5)*(.06 + .10*threat), 0, 1);
+    let g, tone, level;
+    if (glyph >= 0){ g = glyph; tone = 3; level = glum; }
+    else {
+      g = clamp(Math.pow(lum,.85)*(nR-1)|0, 0, nR-1);
+      if (lum < .22 && lum > .03 && hatchM[i] && g < 4) g = 5 + (speck[i]*4|0);
+      tone = lum < .05 ? 0 : (red >= .40 && lum >= .14) ? 2 : (lum >= .42 && red < .40) ? 3 : 1;
+      level = .55 + .45*clamp(lum*1.4, 0, 1);
+    }
+    codeBuf[i] = g*65536 + tone*256 + clamp(Math.round(level*(N_LEVELS-1)), 0, N_LEVELS-1);
+  }
+}
+
+function draw(glitch){
+  ctx.fillStyle = "#000"; ctx.fillRect(0,0,cv.width,cv.height);
+  for (let r=0;r<rows;r++){
+    let shift = 0;
+    if (glitch > .05 && Math.random() < glitch*.08) shift = ((Math.random()*2-1)*10*glitch|0)*cw;
+    const dy = r*ch;
+    for (let c=0;c<cols;c++){
+      const code = codeBuf[r*cols+c], g = code >> 16;
+      if (g === 0) continue;
+      const tone = (code >> 8) & 255, level = code & 255;
+      ctx.drawImage(atlas, g*cw, (tone*N_LEVELS+level)*ch, cw, ch, c*cw + shift, dy, cw, ch);
+    }
+  }
+  if (glitch > .05){
+    // chromatic split
+    const k = (2 + glitch*9)*dpr | 0;
+    ctx.globalCompositeOperation = "lighter";
+    ctx.globalAlpha = .35*glitch;
+    ctx.drawImage(cv, k, 0);
+    ctx.globalCompositeOperation = "source-over"; ctx.globalAlpha = 1;
+    for (let n=0; n < glitch*6; n++){
+      const y0 = Math.random()*cv.height|0, h = (2 + Math.random()*16)*dpr|0;
+      ctx.drawImage(cv, 0, y0, cv.width, h, ((Math.random()*2-1)*30*dpr)|0, y0, cv.width, h);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// the eye's mind
+// ---------------------------------------------------------------------------
+const brain = {yaw:0, pitch:0, pupil:1, threat:0, glitch:0, blinkT:-1, nextBlink:performance.now()/1000+3,
+               jit:[0,0], nextJit:0, wander:[0,0], nextWander:0, state:"SEARCHING"};
+const face = {seen:false, lastSeen:-9, yaw:0, pitch:0, dist:40, blink:0, speed:0, px:null, py:null, pd:null};
+let touch = null;
+
+function think(dt, now){
+  let tYaw, tPitch, near = 0;
+  const lost = now - face.lastSeen > 1.2;
+  if (!lost){
+    tYaw = face.yaw; tPitch = face.pitch;
+    near = clamp((35 - face.dist)/20, 0, 1);
+    brain.state = face.dist < 22 ? "TOO CLOSE" : "LOCKED";
+  } else if (touch){
+    tYaw = Math.atan2(touch.x - W/2, H*.9); tPitch = Math.atan2(-(touch.y - H/2), H*.9);
+    brain.state = "FOLLOWING";
+  } else {
+    if (now > brain.nextWander){ brain.wander = [(Math.random()*2-1)*.5, (Math.random()*2-1)*.25]; brain.nextWander = now + .6 + Math.random()*1.6; }
+    [tYaw, tPitch] = brain.wander;
+    brain.state = "SEARCHING";
+  }
+  tYaw = clamp(tYaw, -.55, .55); tPitch = clamp(tPitch, -.26, .30);
+  const target = clamp(face.speed/1.2, 0, 1)*.8 + near*.6;
+  brain.threat += (target - brain.threat)*Math.min(1, dt*(target > brain.threat ? 6 : .9));
+  face.speed *= Math.exp(-dt*4);
+  if (now > brain.nextJit){ const a = .012 + .03*brain.threat; brain.jit = [(Math.random()*2-1)*a, (Math.random()*2-1)*a]; brain.nextJit = now + .15 + Math.random()*.75; }
+  const follow = 1 - Math.exp(-dt*(16 + 20*brain.threat));
+  brain.yaw += (tYaw + brain.jit[0] - brain.yaw)*follow;
+  brain.pitch += (tPitch + brain.jit[1] - brain.pitch)*follow;
+  const breathe = .06*Math.sin(now*1.3) + .03*Math.sin(now*3.1);
+  const tp = (lost ? 1.25 : 1.10) + breathe - .62*brain.threat;
+  brain.pupil += (tp - brain.pupil)*Math.min(1, dt*7);
+  brain.glitch = Math.max(0, brain.glitch - dt*2.2);
+  if (Math.random() < dt*(.06 + 1.4*brain.threat**2)) brain.glitch = Math.max(brain.glitch, .35 + Math.random()*.5);
+  // own blinks + mirrored user blinks
+  if (now > brain.nextBlink){ if (brain.blinkT < 0) brain.blinkT = 0; brain.nextBlink = now + 2.5 + Math.random()*3.5; }
+  let blink = 0;
+  if (brain.blinkT >= 0){ brain.blinkT += dt; const q = brain.blinkT/.17; if (q >= 1) brain.blinkT = -1; else blink = Math.pow(Math.sin(q*Math.PI), .7); }
+  if (!lost) blink = Math.max(blink, ss(.35, .7, face.blink));
+  const base = .88 + .10*brain.threat - .04*Math.max(0, -brain.pitch*2);
+  return clamp(base*(1 - blink), .02, .88);
+}
+
+// ---------------------------------------------------------------------------
+// face tracking (front camera, on-device)
+// ---------------------------------------------------------------------------
+let landmarker = null, lastDetect = 0;
+async function startCamera(){
+  hud.textContent = "[ENGINE] opening camera…";
+  const stream = await navigator.mediaDevices.getUserMedia({video:{facingMode:"user", width:{ideal:640}, height:{ideal:480}}, audio:false});
+  video.srcObject = stream; await video.play();
+  hud.textContent = "[ENGINE] loading face tracker…";
+  const {FaceLandmarker, FilesetResolver} = await import(MP + "/vision_bundle.mjs");
+  const files = await FilesetResolver.forVisionTasks(MP + "/wasm");
+  const opts = d => ({baseOptions:{modelAssetPath:MODEL, delegate:d}, runningMode:"VIDEO", numFaces:1, outputFaceBlendshapes:true});
+  try { landmarker = await FaceLandmarker.createFromOptions(files, opts("GPU")); }
+  catch { landmarker = await FaceLandmarker.createFromOptions(files, opts("CPU")); }
+}
+
+function track(now){
+  if (!landmarker || video.readyState < 2 || now - lastDetect < 1/24) return;
+  lastDetect = now;
+  const res = landmarker.detectForVideo(video, performance.now());
+  const lm = res.faceLandmarks && res.faceLandmarks[0];
+  if (!lm) return;
+  const L = lm[468] || lm[33], Rr = lm[473] || lm[263];
+  const ex = 1 - (L.x + Rr.x)/2, ey = (L.y + Rr.y)/2;        // mirrored, like a selfie
+  const portrait = video.videoHeight >= video.videoWidth;
+  const fovX = portrait ? 0.95 : 1.15, fovY = portrait ? 1.20 : 0.90;
+  const ipd = Math.hypot(L.x - Rr.x, (L.y - Rr.y)*video.videoHeight/video.videoWidth) || .1;
+  const dist = clamp(6.3/(2*Math.tan(fovX/2)*ipd), 10, 120);          // cm
+  const yaw = (ex - .5)*fovX, pitch = (.5 - ey)*fovY + Math.atan2(7, dist);
+  if (face.px !== null){
+    const dtd = Math.max(1e-3, now - face.lastSeen);
+    face.speed = Math.max(face.speed, (Math.hypot(ex - face.px, ey - face.py)*2 + Math.max(0, face.pd - dist)/30)/dtd/4);
+  }
+  face.px = ex; face.py = ey; face.pd = dist;
+  face.yaw = yaw; face.pitch = pitch; face.dist = dist; face.lastSeen = now;
+  const bs = res.faceBlendshapes && res.faceBlendshapes[0];
+  if (bs){ let b = 0, n = 0; for (const c of bs.categories) if (c.categoryName === "eyeBlinkLeft" || c.categoryName === "eyeBlinkRight"){ b += c.score; n++; } face.blink = n ? b/n : 0; }
+}
+
+// ---------------------------------------------------------------------------
+// input, wake lock, loop
+// ---------------------------------------------------------------------------
+cv.addEventListener("pointerdown", e => { brain.threat = 1; brain.glitch = 1; touch = {x:e.clientX, y:e.clientY}; });
+cv.addEventListener("pointermove", e => { if (touch) touch = {x:e.clientX, y:e.clientY}; });
+const endTouch = () => { touch = null; };
+cv.addEventListener("pointerup", endTouch); cv.addEventListener("pointercancel", endTouch);
+
+let wakeLock = null;
+async function keepAwake(){ try { wakeLock = await navigator.wakeLock?.request("screen"); } catch {} }
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && landmarker) keepAwake(); });
+
+document.getElementById("wake").addEventListener("click", async () => {
+  gate.classList.add("hide"); keepAwake();
+  try { await startCamera(); }
+  catch (err) { hud.textContent = "[CAMERA] not available — touch the screen and it follows your finger"; landmarker = null; }
+});
+
+let resizeTimer = 0;
+window.addEventListener("resize", () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(setup, 150); });
+
+setup();
+let last = performance.now()/1000, t0 = last, hudT = 0;
+function loop(){
+  const now = performance.now()/1000, dt = Math.min(.1, now - last); last = now;
+  try { track(now); } catch {}
+  const lid = think(dt, now);
+  renderFrame(now - t0, brain.yaw, brain.pitch, brain.pupil, lid, brain.threat);
+  draw(brain.glitch);
+  if (landmarker && now - hudT > .25){
+    hudT = now;
+    const lost = now - face.lastSeen > 1.2;
+    hud.textContent = `[TRACK] ${brain.state}  ${lost ? "" : "dist " + Math.round(face.dist) + "cm  "}pupil ${brain.pupil.toFixed(2)}`;
+  }
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+}
+</script>
+</body>
+</html>
